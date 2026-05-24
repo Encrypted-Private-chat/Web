@@ -1,6 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Peer from 'peerjs'
-import { decrypt, encrypt, exportKey, generateKey, importKey } from './crypto'
+import {
+  base64ToBytes,
+  bytesToBase64,
+  decrypt,
+  encrypt,
+  exportKey,
+  generateKey,
+  importKey,
+} from './crypto'
+
+// Files are sent over the same encrypted channel, split into chunks so a
+// single WebRTC message never gets too large. Cap the total size to keep the
+// transfer snappy in the browser.
+export const MAX_FILE_BYTES = 50 * 1024 * 1024 // 50 MB
+const CHUNK_BYTES = 16 * 1024 // 16 KB of raw bytes per chunk
 
 /**
  * Manages a single 1:1 peer-to-peer chat session.
@@ -10,9 +24,9 @@ import { decrypt, encrypt, exportKey, generateKey, importKey } from './crypto'
  *   invite link.
  * - role "join": imports the key from the invite link and dials the host.
  *
- * Every message is AES-GCM encrypted before it leaves the browser, and
- * nothing is ever persisted — when the component unmounts (tab close,
- * navigate away), the peer is destroyed and all messages vanish.
+ * Text, files, replies and typing all travel AES-GCM encrypted, and nothing
+ * is ever persisted — when the component unmounts (tab close, navigate away)
+ * the peer is destroyed, object URLs are revoked, and everything vanishes.
  *
  * Status values: creating | waiting | connecting | connected | peer-left | error
  */
@@ -31,6 +45,15 @@ export function usePeerChat({ role, hostId, keyB64, profile }) {
   const profileRef = useRef(profile)
   profileRef.current = profile
 
+  // In-flight incoming file buffers, keyed by file id; and every object URL
+  // we create so we can revoke them on teardown (avoids memory leaks).
+  const incomingRef = useRef({})
+  const objectUrlsRef = useRef([])
+
+  const updateMessage = useCallback((id, patch) => {
+    setMessages((arr) => arr.map((m) => (m.id === id ? { ...m, ...patch } : m)))
+  }, [])
+
   // Low-level send: encrypts a JSON payload and pushes it down the channel.
   const send = useCallback(async (payload) => {
     const conn = connRef.current
@@ -45,23 +68,77 @@ export function usePeerChat({ role, hostId, keyB64, profile }) {
   }, [])
 
   const sendMessage = useCallback(
-    async (text) => {
-      const msg = { t: 'msg', id: crypto.randomUUID(), text, ts: Date.now() }
-      await send(msg)
-      setMessages((arr) => [
-        ...arr,
-        { id: msg.id, text, mine: true, ts: msg.ts },
-      ])
+    async (text, replyTo) => {
+      const id = crypto.randomUUID()
+      const ts = Date.now()
+      const reply = makeReplyMeta(replyTo)
+      await send({ t: 'msg', id, text, ts, reply })
+      setMessages((arr) => [...arr, { id, text, mine: true, ts, reply }])
     },
     [send],
   )
 
-  const sendTyping = useCallback(
-    (on) => {
-      send({ t: 'typing', on: !!on })
+  const sendFile = useCallback(
+    async (file, replyTo) => {
+      const conn = connRef.current
+      const key = cryptoKeyRef.current
+      if (!conn || !conn.open || !key) return
+
+      const id = crypto.randomUUID()
+      const ts = Date.now()
+      const mime = file.type || 'application/octet-stream'
+      const kind = mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('video/')
+          ? 'video'
+          : 'file'
+      const reply = makeReplyMeta(replyTo)
+
+      // Local echo: we already have the file, so preview it directly.
+      const localUrl = URL.createObjectURL(file)
+      objectUrlsRef.current.push(localUrl)
+      setMessages((arr) => [
+        ...arr,
+        {
+          id,
+          mine: true,
+          ts,
+          kind,
+          name: file.name,
+          mime,
+          size: file.size,
+          url: localUrl,
+          status: 'done',
+          progress: 1,
+          reply,
+        },
+      ])
+
+      await send({
+        t: 'file-meta',
+        id,
+        ts,
+        name: file.name,
+        mime,
+        size: file.size,
+        kind,
+        reply,
+      })
+
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      for (let off = 0, seq = 0; off < bytes.length; off += CHUNK_BYTES, seq++) {
+        if (!connRef.current?.open) break // peer left mid-transfer
+        const slice = bytes.subarray(off, off + CHUNK_BYTES)
+        await send({ t: 'file-chunk', id, seq, data: bytesToBase64(slice) })
+        // Yield occasionally so the channel buffer can drain.
+        if ((seq & 7) === 7) await new Promise((r) => setTimeout(r, 0))
+      }
+      await send({ t: 'file-end', id })
     },
     [send],
   )
+
+  const sendTyping = useCallback((on) => send({ t: 'typing', on: !!on }), [send])
 
   const leave = useCallback(() => {
     try {
@@ -74,6 +151,8 @@ export function usePeerChat({ role, hostId, keyB64, profile }) {
     } catch {
       /* ignore */
     }
+    objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u))
+    objectUrlsRef.current = []
   }, [])
 
   useEffect(() => {
@@ -86,10 +165,57 @@ export function usePeerChat({ role, hostId, keyB64, profile }) {
         setPeerTyping(false)
         setMessages((arr) => [
           ...arr,
-          { id: msg.id, text: msg.text, mine: false, ts: msg.ts },
+          { id: msg.id, text: msg.text, mine: false, ts: msg.ts, reply: msg.reply },
         ])
       } else if (msg.t === 'typing') {
         setPeerTyping(msg.on)
+      } else if (msg.t === 'file-meta') {
+        setPeerTyping(false)
+        incomingRef.current[msg.id] = {
+          mime: msg.mime,
+          size: msg.size,
+          chunks: [],
+          received: 0,
+          lastTick: -1,
+        }
+        setMessages((arr) => [
+          ...arr,
+          {
+            id: msg.id,
+            mine: false,
+            ts: msg.ts,
+            kind: msg.kind,
+            name: msg.name,
+            mime: msg.mime,
+            size: msg.size,
+            url: null,
+            status: 'receiving',
+            progress: 0,
+            reply: msg.reply,
+          },
+        ])
+      } else if (msg.t === 'file-chunk') {
+        const f = incomingRef.current[msg.id]
+        if (!f) return
+        const bytes = base64ToBytes(msg.data)
+        f.chunks[msg.seq] = bytes
+        f.received += bytes.length
+        const progress = f.size ? Math.min(1, f.received / f.size) : 0
+        const tick = Math.floor(progress * 50) // throttle re-renders
+        if (tick !== f.lastTick) {
+          f.lastTick = tick
+          updateMessage(msg.id, { progress })
+        }
+      } else if (msg.t === 'file-end') {
+        const f = incomingRef.current[msg.id]
+        if (!f) return
+        const blob = new Blob(f.chunks, {
+          type: f.mime || 'application/octet-stream',
+        })
+        const url = URL.createObjectURL(blob)
+        objectUrlsRef.current.push(url)
+        delete incomingRef.current[msg.id]
+        updateMessage(msg.id, { url, status: 'done', progress: 1 })
       }
     }
 
@@ -146,8 +272,8 @@ export function usePeerChat({ role, hostId, keyB64, profile }) {
       if (cancelled) return
       cryptoKeyRef.current = cryptoKey
 
-      // Connect to the free PeerJS broker (signaling only — message
-      // content never passes through it).
+      // Connect to the free PeerJS broker (signaling only — message content
+      // never passes through it).
       const peer = new Peer()
       peerRef.current = peer
 
@@ -211,9 +337,22 @@ export function usePeerChat({ role, hostId, keyB64, profile }) {
     peerProfile,
     peerTyping,
     sendMessage,
+    sendFile,
     sendTyping,
     leave,
   }
+}
+
+/** Compact, transferable description of a message being replied to. */
+function makeReplyMeta(m) {
+  if (!m) return undefined
+  let text
+  if (m.kind === 'image') text = '📷 Photo'
+  else if (m.kind === 'video') text = '🎬 Video'
+  else if (m.kind === 'file') text = '📎 ' + (m.name || 'File')
+  else text = m.text || ''
+  // authorMine is relative to the sender; the receiver flips it for display.
+  return { id: m.id, text: text.slice(0, 140), authorMine: !!m.mine }
 }
 
 function friendlyPeerError(err) {

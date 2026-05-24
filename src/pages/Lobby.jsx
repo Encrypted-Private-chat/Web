@@ -52,26 +52,26 @@ export default function Lobby() {
 
   return (
     <CardScreen>
-      <div className="mb-6 flex items-center justify-between">
+      <div className="mb-6 flex items-center justify-between gap-2">
         <Logo />
         <button
           onClick={switchIdentity}
-          className="text-xs text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline"
+          className="shrink-0 text-xs text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline"
         >
           Switch identity
         </button>
       </div>
 
       <div className="mb-6 flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/50 p-4">
-        <div className="flex h-12 w-12 items-center justify-center rounded-full bg-emerald-400/15 text-2xl">
+        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-emerald-400/15 text-2xl">
           {profile.icon}
         </div>
         <div className="min-w-0">
           <p className="truncate font-medium text-slate-100">{profile.name}</p>
           <p className="text-sm text-slate-400">Age {profile.age}</p>
         </div>
-        <div className="ml-auto">
-          <LockBadge />
+        <div className="ml-auto shrink-0">
+          <LockBadge compact />
         </div>
       </div>
 
@@ -95,7 +95,10 @@ export default function Lobby() {
       </button>
 
       {/* Option 2 — join via link */}
-      <form onSubmit={joinChat} className="rounded-2xl border border-white/10 bg-slate-900/50 p-4">
+      <form
+        onSubmit={joinChat}
+        className="rounded-2xl border border-white/10 bg-slate-900/50 p-4"
+      >
         <label className="mb-2 flex items-center gap-2 font-semibold text-slate-200">
           <span className="text-2xl">📥</span> Join someone’s chat
         </label>
@@ -107,7 +110,7 @@ export default function Lobby() {
             setError('')
           }}
           placeholder="Paste the invite link here"
-          className="w-full rounded-xl border border-white/10 bg-slate-950/60 px-4 py-2.5 text-sm text-slate-100 placeholder-slate-500 outline-none transition focus:border-emerald-400/60 focus:ring-2 focus:ring-emerald-400/20"
+          className="w-full rounded-xl border border-white/10 bg-slate-950/60 px-4 py-2.5 text-base text-slate-100 placeholder-slate-500 outline-none transition focus:border-emerald-400/60 focus:ring-2 focus:ring-emerald-400/20 sm:text-sm"
         />
         {error && <p className="mt-2 text-xs text-rose-400">{error}</p>}
         <button

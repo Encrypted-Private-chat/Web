@@ -11,6 +11,9 @@ body {
   background: #020617;
   -webkit-font-smoothing: antialiased;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* Stop iOS rubber-band / pull-to-refresh from fighting the chat scroll. */
+  overscroll-behavior-y: none;
+  overflow-x: hidden;
 }
 
 /* Entrance animation for cards & messages */
