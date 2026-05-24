@@ -1,0 +1,17 @@
+node_modules
+dist
+dist-ssr
+
+# Local self-signed dev TLS cert (run `npm run gen-cert` to recreate)
+certs
+*.local
+.DS_Store
+.env
+.env.*
+!.env.example
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.vscode/*
+!.vscode/extensions.json
+.idea
